@@ -1,0 +1,153 @@
+name: Create Staging PR
+
+# Cherry-picks all non-merge commits from the current feature branch's
+# develop PR(s) onto the latest `staging`, then opens a PR to `staging`.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  create-staging-pr:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FEATURE_BRANCH: ${{ github.ref_name }}
+      BASE_BRANCH: develop
+      STAGING_BRANCH: staging
+      REPO: ${{ github.repository }}
+
+    steps:
+    - name: Checkout source code (full history)
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Configure git identity
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+
+    - name: Resolve branch names
+      run: |
+        set -euo pipefail
+        echo "Feature branch : $FEATURE_BRANCH"
+        echo "PR base branch : $BASE_BRANCH"
+        echo "Staging branch : $STAGING_BRANCH"
+        if [ "$FEATURE_BRANCH" = "$STAGING_BRANCH" ] || [ "$FEATURE_BRANCH" = "$BASE_BRANCH" ]; then
+          echo "::error::Run this workflow from a feature branch, not '$FEATURE_BRANCH'."
+          exit 1
+        fi
+        echo "STAGING_PR_BRANCH=${FEATURE_BRANCH}-staging" >> "$GITHUB_ENV"
+        echo "Staging PR branch will be: ${FEATURE_BRANCH}-staging"
+
+    - name: Find develop PR(s) for feature branch
+      run: |
+        set -euo pipefail
+        echo "Searching PRs with head='$FEATURE_BRANCH' base='$BASE_BRANCH' ..."
+        gh pr list \
+          --head "$FEATURE_BRANCH" \
+          --base "$BASE_BRANCH" \
+          --state all \
+          --json number,title,url \
+          --jq '.[] | "PR #\(.number)  \(.title)  \(.url)"' | tee pr_list.txt
+
+        gh pr list \
+          --head "$FEATURE_BRANCH" \
+          --base "$BASE_BRANCH" \
+          --state all \
+          --json number \
+          --jq '.[].number' > pr_numbers.txt
+
+        if [ ! -s pr_numbers.txt ]; then
+          echo "::error::No PRs found with head='$FEATURE_BRANCH' and base='$BASE_BRANCH'."
+          exit 1
+        fi
+        echo "Matched $(wc -l < pr_numbers.txt) PR(s)."
+
+    - name: Collect, filter, dedupe and sort commits
+      run: |
+        set -euo pipefail
+        : > commits_raw.tsv
+        while read -r PR; do
+          [ -z "$PR" ] && continue
+          echo "Fetching commits for PR #$PR ..."
+          # Keep only non-merge commits (parents <= 1). Emit: <sha>\t<committer-date>
+          gh api --paginate "repos/$REPO/pulls/$PR/commits" \
+            --jq '.[] | select((.parents | length) <= 1) | [.sha, .commit.committer.date] | @tsv' \
+            >> commits_raw.tsv
+        done < pr_numbers.txt
+
+        if [ ! -s commits_raw.tsv ]; then
+          echo "::error::No non-merge commits found across the matched PR(s)."
+          exit 1
+        fi
+
+        # Dedupe by sha, then sort chronologically by committer date (ISO-8601 sorts lexically).
+        sort -t$'\t' -k2,2 commits_raw.tsv | awk -F'\t' '!seen[$1]++' > commits_sorted.tsv
+        cut -f1 commits_sorted.tsv > commit_shas.txt
+
+        echo "Commits to cherry-pick (chronological):"
+        cat commits_sorted.tsv
+        echo "Total: $(wc -l < commit_shas.txt) commit(s)."
+
+    - name: Recreate staging PR branch from latest staging
+      run: |
+        set -euo pipefail
+        git fetch origin "$STAGING_BRANCH"
+        # -B recreates the branch on every run for idempotent behaviour.
+        git checkout -B "$STAGING_PR_BRANCH" "origin/$STAGING_BRANCH"
+        echo "Created fresh branch '$STAGING_PR_BRANCH' from 'origin/$STAGING_BRANCH'."
+
+    - name: Cherry-pick commits
+      run: |
+        set -euo pipefail
+        while read -r SHA; do
+          [ -z "$SHA" ] && continue
+          echo "Cherry-picking $SHA ..."
+          if ! git cherry-pick "$SHA"; then
+            echo "::error::Cherry-pick conflict on commit $SHA. Aborting."
+            git cherry-pick --abort || true
+            exit 1
+          fi
+        done < commit_shas.txt
+        echo "All commits cherry-picked successfully."
+
+    - name: Push staging PR branch
+      run: |
+        set -euo pipefail
+        # Force push because the branch is recreated on every run.
+        git push --force origin "$STAGING_PR_BRANCH"
+        echo "Pushed '$STAGING_PR_BRANCH' to origin."
+
+    - name: Create or reuse PR to staging
+      run: |
+        set -euo pipefail
+        EXISTING=$(gh pr list \
+          --head "$STAGING_PR_BRANCH" \
+          --base "$STAGING_BRANCH" \
+          --state open \
+          --json url \
+          --jq '.[0].url // ""')
+
+        if [ -n "$EXISTING" ]; then
+          PR_URL="$EXISTING"
+          echo "Reusing existing PR: $PR_URL"
+        else
+          PR_URL=$(gh pr create \
+            --head "$STAGING_PR_BRANCH" \
+            --base "$STAGING_BRANCH" \
+            --title "Staging: $FEATURE_BRANCH" \
+            --body "Automated staging PR generated from \`$FEATURE_BRANCH\`.
+
+        Contains the non-merge commits from the feature branch's \`$BASE_BRANCH\` PR(s), cherry-picked onto the latest \`$STAGING_BRANCH\`.")
+          echo "Created PR: $PR_URL"
+        fi
+
+        echo "Final PR URL: $PR_URL"
+        echo "### Staging PR: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
